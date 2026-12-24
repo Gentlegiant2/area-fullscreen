@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { width: 260px; margin: 0; padding: 14px; background: #1a1b1e; color: #e9ecef; font: 14px system-ui, sans-serif; }
+  button { width: 100%; padding: 8px; margin-top: 8px; border: 0; border-radius: 6px; background: #2c2e33; color: #e9ecef; font: inherit; cursor: pointer; }
+  button:hover { background: #373a40; }
+  button.primary { background: #228be6; color: #fff; }
+  button.primary:hover { background: #1c7ed6; }
+  .label { color: #909296; font-size: 12px; }
+  #key { margin-top: 4px; padding: 8px; border: 1px solid #373a40; border-radius: 6px; text-align: center; font-weight: 600; }
+  #key.recording { border-color: #4dabf7; color: #4dabf7; }
+  .row { display: flex; justify-content: space-between; margin-top: 6px; }
+  input[type=range] { width: 100%; margin: 8px 0 0; accent-color: #228be6; }
+  #msg { min-height: 16px; margin-top: 8px; color: #ffa94d; font-size: 12px; }
+</style>
+</head>
+<body>
+  <div class="label">Hotkey</div>
+  <div id="key">…</div>
+  <button id="change">Change hotkey</button>
+  <button id="reset">Reset to default</button>
+  <button id="start" class="primary">Select area now</button>
+  <div id="msg"></div>
+  <div class="label row"><span>Zoom per scroll notch</span><output id="zoomValue">15%</output></div>
+  <input id="zoomStep" type="range" min="5" max="50" step="5" value="15">
+  <script src="popup.js"></script>
+</body>
+</html>
