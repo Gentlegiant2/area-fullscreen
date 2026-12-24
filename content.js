@@ -58,6 +58,22 @@ if (!window.__areaFullscreen) {
       }
     }
 
+    // Take over the mouse while our layer is up: the page gets none of it.
+    const MOUSE_EVENTS = [
+      "pointerdown", "pointermove", "pointerup", "pointercancel", "pointerover", "pointerout",
+      "mousedown", "mousemove", "mouseup", "mouseover", "mouseout",
+      "click", "dblclick", "auxclick", "contextmenu", "dragstart", "selectstart",
+    ];
+    function grabMouse(handler) {
+      for (const type of MOUSE_EVENTS) {
+        listen(window, type, (e) => {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          if (e.isTrusted) handler(e);
+        }, true);
+      }
+    }
+
     // ---- Step 1: drag a rectangle ----
     function select() {
       mode = "selecting";
@@ -81,36 +97,37 @@ if (!window.__areaFullscreen) {
         w: Math.abs(e.clientX - start.x), h: Math.abs(e.clientY - start.y),
       });
 
-      listen(shade, "pointerdown", (e) => {
-        if (e.button !== 0) return;
-        e.preventDefault();
-        shade.setPointerCapture(e.pointerId);
-        start = { x: e.clientX, y: e.clientY };
-        shade.style.background = "transparent";
-      });
-      listen(shade, "pointermove", (e) => {
-        if (!start) return;
-        const r = rectTo(e);
-        Object.assign(box.style, {
-          display: "block", left: r.x + "px", top: r.y + "px", width: r.w + "px", height: r.h + "px",
-        });
-      });
-      listen(shade, "pointerup", (e) => {
-        if (!start) return;
-        const r = rectTo(e);
-        start = null;
-        if (r.w < 10 || r.h < 10) {
-          box.style.display = "none";
-          shade.style.background = "rgba(0,0,0,.35)";
-          return;
+      const layer = host;
+      let done = false;
+      grabMouse((e) => {
+        if (done) return;
+        if (e.type === "pointerdown" && e.button === 0) {
+          host.setPointerCapture(e.pointerId);
+          start = { x: e.clientX, y: e.clientY };
+          shade.style.background = "transparent";
+        } else if (e.type === "pointermove" && start) {
+          const r = rectTo(e);
+          Object.assign(box.style, {
+            display: "block", left: r.x + "px", top: r.y + "px", width: r.w + "px", height: r.h + "px",
+          });
+        } else if (e.type === "pointerup" && start) {
+          const r = rectTo(e);
+          start = null;
+          if (r.w < 10 || r.h < 10) {
+            box.style.display = "none";
+            shade.style.background = "rgba(0,0,0,.35)";
+            return;
+          }
+          done = true;
+          // The release still has a click to deliver. Keep this layer up until it has
+          // passed, or it would land on the page underneath.
+          setTimeout(() => {
+            if (host !== layer) return; // cancelled in the meantime
+            close();
+            view(r);
+          }, 0);
         }
-        close();
-        view(r);
       });
-      // Clicks on the layer must not reach the page (which might close a viewer, etc.)
-      for (const type of ["click", "mousedown", "mouseup", "pointerdown", "pointerup"]) {
-        listen(host, type, (e) => e.stopPropagation());
-      }
       listen(window, "wheel", (e) => e.preventDefault(), { capture: true, passive: false });
       onEscape(close);
     }
@@ -149,25 +166,28 @@ if (!window.__areaFullscreen) {
       return w >= 1 && h >= 1 ? { x, y, w, h } : null;
     }
 
-    // Where the video's picture actually shows: without letterboxing, and cut to
-    // the player box around it (sites like YouTube clip the video element).
-    function pictureOf(video) {
+    // Where the video's picture is drawn, and which part of it actually shows
+    // (sites like YouTube clip the video element inside a player box).
+    function videoRects(video) {
       const b = video.getBoundingClientRect();
-      let pic = { x: b.x, y: b.y, w: b.width, h: b.height };
+      const box = { x: b.x, y: b.y, w: b.width, h: b.height };
       const fit = getComputedStyle(video).objectFit;
-      if ((fit === "contain" || fit === "scale-down") && video.videoWidth) {
-        const s = Math.min(b.width / video.videoWidth, b.height / video.videoHeight);
+      let picture = box;
+      if (fit !== "fill" && video.videoWidth) {
+        const scales = [b.width / video.videoWidth, b.height / video.videoHeight];
+        const s = fit === "cover" ? Math.max(...scales) : Math.min(...scales);
         const w = video.videoWidth * s;
         const h = video.videoHeight * s;
-        pic = { x: b.x + (b.width - w) / 2, y: b.y + (b.height - h) / 2, w, h };
+        picture = { x: b.x + (b.width - w) / 2, y: b.y + (b.height - h) / 2, w, h };
       }
-      for (let n = video.parentElement; n && n !== document.body && n !== root && pic; n = n.parentElement) {
+      let visible = intersect(picture, box);
+      for (let n = video.parentElement; n && n !== document.body && n !== root && visible; n = n.parentElement) {
         const css = getComputedStyle(n);
         if (css.overflowX === "visible" && css.overflowY === "visible") continue;
         const c = n.getBoundingClientRect();
-        if (c.width && c.height) pic = intersect(pic, { x: c.x, y: c.y, w: c.width, h: c.height });
+        if (c.width && c.height) visible = intersect(visible, { x: c.x, y: c.y, w: c.width, h: c.height });
       }
-      return pic && pic.w >= 1 && pic.h >= 1 ? pic : null;
+      return visible && { picture, visible };
     }
 
     // The video that makes up most of the selection, if there is one.
@@ -175,37 +195,324 @@ if (!window.__areaFullscreen) {
       let best = null;
       let most = 0.5 * r.w * r.h;
       for (const video of document.querySelectorAll("video")) {
+        // Copy-protected videos can't be redrawn, so they are zoomed like a page.
+        if (!video.videoWidth || video.mediaKeys) continue;
         if (!video.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
-        const picture = pictureOf(video);
-        if (picture && overlap(picture, r) >= most) {
-          most = overlap(picture, r);
-          best = { video, picture };
+        const rects = videoRects(video);
+        if (rects && overlap(rects.visible, r) >= most) {
+          most = overlap(rects.visible, r);
+          best = { video, ...rects };
         }
       }
       return best;
     }
 
-    // ---- Step 2: zoom the live page so the selection fills the screen ----
-    // While viewing, a plain click goes to the page, a drag moves the view, the
-    // wheel zooms and a double-click exits.
+    // ---- Step 2: show the selection full screen ----
+    // While viewing, drag moves the view, the wheel zooms and a double-click exits.
+    // Nothing on the page is clickable.
     function view(r) {
       mode = "viewing";
-      const anchor = anchorFor(r);
-      // On a video the view stays inside the picture and never scrolls the page.
       const found = videoIn(r);
-      const video = found && found.video;
-      let bounds = found && found.picture;
-      let part = null;       // the selected part of the picture, as fractions of it
-      if (found) {
-        const p = intersect(r, bounds);
-        part = { u: (p.x - bounds.x) / bounds.w, v: (p.y - bounds.y) / bounds.h, w: p.w / bounds.w, h: p.h / bounds.h };
+      if (found) viewVideo(r, found);
+      else viewPage(r);
+    }
+
+    const between = (v, lo, hi) => Math.max(lo, Math.min(v, hi));
+
+    // What both kinds of view share: mouse, wheel, keys and the full-screen window.
+    function viewer(shadow, { layout, pan, zoomAt, restore }) {
+      host.style.setProperty("cursor", "grab", "important");
+      host.style.setProperty("touch-action", "none", "important");
+      const exitBtn = el(shadow, {
+        position: "absolute", top: "12px", right: "12px", width: "36px", height: "36px",
+        borderRadius: "18px", background: "rgba(30,30,30,.85)", color: "#fff",
+        font: "18px/36px system-ui, sans-serif", textAlign: "center",
+        opacity: "0", transition: "opacity .25s",
+      }, "\u2715");
+
+      let previousState = null;
+      let exited = false;
+      function exit() {
+        if (exited) return;
+        exited = true;
+        close();
+        restore();
+        if (previousState) browser.runtime.sendMessage({ type: "exit", state: previousState });
       }
-      const cam = { k: 1, u: 0.5, v: 0.5 }; // zoom (1 = whole video) and the centre shown
+      api.exit = exit;
+
+      let frame = 0;
+      const refit = () => {
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(() => mode === "viewing" && layout());
+      };
+      listen(window, "resize", refit);
+      // Layout can keep settling for a moment after the window changes size.
+      const timers = [150, 500, 1000].map((ms) => setTimeout(refit, ms));
+      cleanup.push(() => { timers.forEach(clearTimeout); cancelAnimationFrame(frame); });
+
+      // ---- Mouse: drag to move; every click is swallowed before the page sees it ----
+      const onExitBtn = (e) => {
+        const b = exitBtn.getBoundingClientRect();
+        return e.clientX >= b.left && e.clientX <= b.right && e.clientY >= b.top && e.clientY <= b.bottom;
+      };
+      let drag = null;
+      let stillPresses = 0; // presses in a row without dragging
+      let hide = 0;
+      let pending = { x: 0, y: 0 };
+      let panFrame = 0;
+      const flush = () => {
+        panFrame = 0;
+        const { x, y } = pending;
+        pending = { x: 0, y: 0 };
+        if (x || y) pan(x, y);
+      };
+      cleanup.push(() => { clearTimeout(hide); cancelAnimationFrame(panFrame); });
+
+      grabMouse((e) => {
+        if (e.type === "pointerdown" && e.button === 0 && !onExitBtn(e)) {
+          drag = { x: e.clientX, y: e.clientY, moved: false };
+          host.setPointerCapture(e.pointerId);
+          host.style.setProperty("cursor", "grabbing", "important");
+        } else if (e.type === "pointermove") {
+          exitBtn.style.opacity = "1";
+          clearTimeout(hide);
+          hide = setTimeout(() => (exitBtn.style.opacity = "0"), 1500);
+          if (!drag) {
+            host.style.setProperty("cursor", onExitBtn(e) ? "pointer" : "grab", "important");
+            return;
+          }
+          const dx = e.clientX - drag.x;
+          const dy = e.clientY - drag.y;
+          if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+          drag = { x: e.clientX, y: e.clientY, moved: true };
+          pending.x += dx;
+          pending.y += dy;
+          if (!panFrame) panFrame = requestAnimationFrame(flush);
+        } else if (e.type === "pointerup" || e.type === "pointercancel") {
+          if (drag) stillPresses = drag.moved ? 0 : stillPresses + 1;
+          drag = null;
+          host.style.setProperty("cursor", "grab", "important");
+        } else if (e.type === "click" && e.button === 0 && onExitBtn(e)) {
+          exit();
+        } else if (e.type === "dblclick" && e.button === 0 && stillPresses >= 2) {
+          // Two quick drags also count as a double-click to the browser, so ignore those.
+          exit();
+        }
+      });
+
+      // ---- Scroll wheel: zoom in or out around the pointer ----
+      let zoomStep = 0.15; // per wheel notch, changed in the toolbar popup
+      browser.storage.local.get({ zoomStep: 15 }).then((v) => (zoomStep = v.zoomStep / 100));
+      let wheel = null;
+      let zoomFrame = 0;
+      function onWheel(e) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        // Read deltaMode first: Firefox then reports mouse wheels in lines (3 per notch).
+        const unit = e.deltaMode === 1 ? 3 : e.deltaMode === 2 ? 1 : 100;
+        const notches = between(e.deltaY / unit, -1, 1);
+        if (!notches) return;
+        wheel = { x: e.clientX, y: e.clientY, notches: (wheel ? wheel.notches : 0) + notches };
+        if (zoomFrame) return;
+        zoomFrame = requestAnimationFrame(() => {
+          zoomFrame = 0;
+          const w = wheel;
+          wheel = null;
+          zoomAt(w.x, w.y, Math.pow(1 + zoomStep, -w.notches));
+        });
+      }
+      cleanup.push(() => cancelAnimationFrame(zoomFrame));
+      listen(window, "wheel", onWheel, { capture: true, passive: false });
+
+      // Leaving the page must not leave the window stuck in full screen.
+      listen(window, "pagehide", exit);
+      onEscape(exit);
+      layout();
+
+      browser.runtime.sendMessage({ type: "enter" }).then((state) => {
+        // If Escape was pressed before the window finished switching, undo it.
+        if (exited) return browser.runtime.sendMessage({ type: "exit", state });
+        previousState = state;
+      });
+    }
+
+    // ---- Videos: redraw the video's own picture. The page is left completely alone ----
+    function viewVideo(r, { video, picture, visible }) {
+      const local = (a) => ({ x: a.x - picture.x, y: a.y - picture.y, w: a.w, h: a.h });
+      let size = { w: picture.w, h: picture.h }; // units for the rectangles below
+      let aspect = video.videoWidth / video.videoHeight;
+      let bounds = local(visible);                  // as much as the page shows
+      let part = local(intersect(r, visible));      // what was selected
+      const cam = { k: 1, u: 0.5, v: 0.5 };         // zoom (1 = whole video) and centre
+      let dragged = false;
+      let src = part;                               // what is on screen now
+      let zoom = 1;
+
+      const shadow = makeLayer();
+      const canvas = document.createElement("canvas");
+      Object.assign(canvas.style, {
+        position: "absolute", inset: "0", width: "100%", height: "100%", background: "#000",
+      });
+      shadow.appendChild(canvas);
+      const ctx = canvas.getContext("2d");
+
+      const fitZoom = () => Math.min(window.innerWidth / bounds.w, window.innerHeight / bounds.h);
+      const offset = () => ({
+        left: (window.innerWidth - src.w * zoom) / 2,
+        top: (window.innerHeight - src.h * zoom) / 2,
+      });
+
+      function draw() {
+        const dpr = window.devicePixelRatio;
+        const width = Math.round(window.innerWidth * dpr);
+        const height = Math.round(window.innerHeight * dpr);
+        if (canvas.width !== width || canvas.height !== height) {
+          canvas.width = width;
+          canvas.height = height;
+        }
+        if (video.readyState < 2) return; // between videos: keep the last frame
+        const ax = video.videoWidth / size.w;
+        const ay = video.videoHeight / size.h;
+        const { left, top } = offset();
+        ctx.clearRect(0, 0, width, height);
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(video, src.x * ax, src.y * ay, src.w * ax, src.h * ay,
+          left * dpr, top * dpr, src.w * zoom * dpr, src.h * zoom * dpr);
+      }
+
+      function layout() {
+        // A different video can start in the same player; show all of it.
+        if (video.videoWidth && Math.abs(video.videoWidth / video.videoHeight - aspect) > 0.01) {
+          aspect = video.videoWidth / video.videoHeight;
+          size = { w: video.videoWidth, h: video.videoHeight };
+          bounds = { x: 0, y: 0, ...size };
+          part = bounds;
+          dragged = false;
+          Object.assign(cam, { k: 1, u: 0.5, v: 0.5 });
+        }
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        if (dragged) {
+          zoom = fitZoom() * cam.k;
+          const w = Math.min(bounds.w, vw / zoom);
+          const h = Math.min(bounds.h, vh / zoom);
+          cam.u = between(cam.u, w / bounds.w / 2, 1 - w / bounds.w / 2);
+          cam.v = between(cam.v, h / bounds.h / 2, 1 - h / bounds.h / 2);
+          src = { x: bounds.x + cam.u * bounds.w - w / 2, y: bounds.y + cam.v * bounds.h - h / 2, w, h };
+        } else {
+          src = part;
+          zoom = Math.min(vw / src.w, vh / src.h);
+        }
+        draw();
+      }
+
+      // Drop the black bars: fill the screen at the same zoom.
+      function expand() {
+        cam.k = Math.max(1, zoom / fitZoom());
+        cam.u = (src.x + src.w / 2 - bounds.x) / bounds.w;
+        cam.v = (src.y + src.h / 2 - bounds.y) / bounds.h;
+        dragged = true;
+        layout();
+      }
+
+      function pan(screenX, screenY) {
+        if (!dragged) expand();
+        cam.u -= screenX / (zoom * bounds.w);
+        cam.v -= screenY / (zoom * bounds.h);
+        layout();
+      }
+
+      function zoomAt(x, y, factor) {
+        if (!dragged) expand();
+        const k = between(cam.k * factor, 1, 20);
+        if (k === cam.k) return;
+        // The spot under the pointer stays under the pointer.
+        const { left, top } = offset();
+        const u = (src.x + (x - left) / zoom - bounds.x) / bounds.w;
+        const v = (src.y + (y - top) / zoom - bounds.y) / bounds.h;
+        cam.k = k;
+        zoom = fitZoom() * k;
+        cam.u = u - (x - window.innerWidth / 2) / (zoom * bounds.w);
+        cam.v = v - (y - window.innerHeight / 2) / (zoom * bounds.h);
+        layout();
+      }
+
+      let loop = 0;
+      const tick = () => {
+        layout();
+        loop = requestAnimationFrame(tick);
+      };
+      viewer(shadow, { layout, pan, zoomAt, restore: () => cancelAnimationFrame(loop) });
+      loop = requestAnimationFrame(tick);
+    }
+
+    // Zooming restyles the page, which would make pinned ("fixed") headers, sidebars
+    // and pop-ups jump around. This holds each of them where it was.
+    function pinFixed() {
+      const PROPS = ["translate", "transition", "box-sizing", "width", "height",
+        "min-width", "min-height", "max-width", "max-height"];
+      const length = (v, size) => !v ? 0 : v.endsWith("%") ? (parseFloat(v) / 100) * size : parseFloat(v) || 0;
+      const pins = [];
+      for (const node of document.querySelectorAll("*")) {
+        if (node === host || !node.style) continue;
+        const css = getComputedStyle(node);
+        if (css.position !== "fixed") continue;
+        const [x, y] = css.translate === "none" ? [] : css.translate.split(" ");
+        pins.push({
+          node,
+          dx: length(x, node.offsetWidth),
+          dy: length(y, node.offsetHeight),
+          saved: PROPS.map((p) => [p, node.style.getPropertyValue(p), node.style.getPropertyPriority(p)]),
+        });
+      }
+      const set = (node, prop, value) => node.style.setProperty(prop, value, "important");
+
+      function settle(pin, was) {
+        if (!was.width && !was.height) return; // hidden
+        let now = pin.node.getBoundingClientRect();
+        if (Math.abs(now.width - was.width) > 0.5 || Math.abs(now.height - was.height) > 0.5) {
+          set(pin.node, "box-sizing", "border-box");
+          for (const side of ["width", "height"]) {
+            set(pin.node, side, pin.node[side === "width" ? "offsetWidth" : "offsetHeight"] * was[side] / now[side] + "px");
+            set(pin.node, "min-" + side, "0px");
+            set(pin.node, "max-" + side, "none");
+          }
+          now = pin.node.getBoundingClientRect();
+        }
+        if (Math.abs(was.x - now.x) > 0.25 || Math.abs(was.y - now.y) > 0.25) {
+          pin.dx += was.x - now.x;
+          pin.dy += was.y - now.y;
+          set(pin.node, "transition", "none");
+          set(pin.node, "translate", `${pin.dx}px ${pin.dy}px`);
+        }
+      }
+
+      return {
+        // Run `change` (which disturbs the layout), then put everything back.
+        keep(change) {
+          const was = pins.map((pin) => pin.node.getBoundingClientRect());
+          change();
+          pins.forEach((pin, i) => settle(pin, was[i]));
+        },
+        release() {
+          for (const pin of pins) {
+            for (const [prop, value, priority] of pin.saved) pin.node.style.setProperty(prop, value, priority);
+          }
+        },
+      };
+    }
+
+    // ---- Everything else: zoom the live page so the selection fills the screen ----
+    function viewPage(r) {
+      const anchor = anchorFor(r);
       const savedStyle = root.getAttribute("style");
       const start = { x: window.scrollX, y: window.scrollY, href: location.href };
       const scrolled = new Map(); // inner scroll areas we moved, with their old positions
       // Some pages lock their own scrolling (for example behind a pop-up viewer).
       const locked = [root, document.body].some((n) => n && getComputedStyle(n).overflowY === "hidden");
+      const width = root.getBoundingClientRect().width;
+      const pins = pinFixed();
 
       let rect = r;          // the part of the unzoomed window that is on screen
       let zoom = 1;
@@ -213,38 +520,21 @@ if (!window.__areaFullscreen) {
       let dragged = false;   // after the first drag the black bars go away
 
       const shadow = makeLayer();
-      // The layer lets clicks through; only the black bars and the close button catch them.
-      host.style.setProperty("pointer-events", "none", "important");
-
-      const bars = [0, 1, 2, 3].map(() => el(shadow, { position: "absolute", background: "#000", pointerEvents: "auto" }));
-      const exitBtn = el(shadow, {
-        position: "absolute", top: "12px", right: "12px", width: "36px", height: "36px",
-        borderRadius: "18px", background: "rgba(30,30,30,.85)", color: "#fff",
-        font: "18px/36px system-ui, sans-serif", textAlign: "center", pointerEvents: "auto", cursor: "pointer",
-        opacity: "0", transition: "opacity .25s",
-      }, "✕");
+      const bars = [0, 1, 2, 3].map(() => el(shadow, { position: "absolute", background: "#000" }));
 
       const set = (prop, value) => root.style.setProperty(prop, value, "important");
       const move = () => set("transform", `translate(${shift.x}px, ${shift.y}px) scale(${zoom})`);
-      const clamp = (v, max) => Math.max(0, Math.min(v, max));
       const elementAt = (x, y) => document.elementsFromPoint(x, y).find((n) => n !== host) || root;
 
-      const between = (v, lo, hi) => Math.max(lo, Math.min(v, hi));
-      const fitZoom = () => Math.min(window.innerWidth / bounds.w, window.innerHeight / bounds.h);
-
-      function videoRect() {
-        const w = Math.min(bounds.w, window.innerWidth / zoom);
-        const h = Math.min(bounds.h, window.innerHeight / zoom);
-        cam.u = between(cam.u, w / bounds.w / 2, 1 - w / bounds.w / 2);
-        cam.v = between(cam.v, h / bounds.h / 2, 1 - h / bounds.h / 2);
-        return { x: bounds.x + cam.u * bounds.w - w / 2, y: bounds.y + cam.v * bounds.h - h / 2, w, h };
-      }
-
+      // The page at normal size, ready to be measured. The empty transform stays on
+      // so that pinned elements don't switch back and forth.
       function unzoom() {
         set("transition", "none");
         set("transform-origin", "0 0");
         set("overflow", "hidden");
-        set("transform", "none");
+        set("box-sizing", "border-box");
+        set("width", width + "px"); // no re-wrapping when the scrollbar goes away
+        set("transform", "translate(0px, 0px)");
       }
 
       // Put `rect` (measured on the unzoomed page) in the middle of the screen.
@@ -252,23 +542,10 @@ if (!window.__areaFullscreen) {
       function place() {
         const vw = window.innerWidth;
         const vh = window.innerHeight;
-        const picture = video && video.isConnected ? pictureOf(video) : null;
-        if (video) {
-          if (picture) bounds = picture;
-          if (dragged) {
-            zoom = fitZoom() * cam.k;
-            rect = videoRect();
-          } else {
-            rect = {
-              x: bounds.x + part.u * bounds.w, y: bounds.y + part.v * bounds.h,
-              w: part.w * bounds.w, h: part.h * bounds.h,
-            };
-            zoom = Math.min(vw / rect.w, vh / rect.h);
-          }
-        } else if (dragged) {
+        if (dragged) {
           const w = vw / zoom;
           const h = vh / zoom;
-          rect = { x: clamp(rect.x, vw - w), y: clamp(rect.y, vh - h), w, h };
+          rect = { x: between(rect.x, 0, vw - w), y: between(rect.y, 0, vh - h), w, h };
         } else {
           if (anchor.node.isConnected) {
             const b = anchor.node.getBoundingClientRect();
@@ -285,8 +562,8 @@ if (!window.__areaFullscreen) {
         const top = (vh - h) / 2;
 
         // Scale first, measure where a reference element landed, then move it into
-        // place. Measuring copes with scrolling and with fixed or sticky elements.
-        const ref = picture ? video : elementAt(rect.x + rect.w / 2, rect.y + rect.h / 2);
+        // place. Measuring copes with scrolling and with sticky elements.
+        const ref = elementAt(rect.x + rect.w / 2, rect.y + rect.h / 2);
         const before = ref.getBoundingClientRect();
         set("transform", `scale(${zoom})`);
         const after = ref.getBoundingClientRect();
@@ -305,8 +582,7 @@ if (!window.__areaFullscreen) {
         bar(bars[3], left + w, top, vw - left - w, h);
       }
 
-      function fit() {
-        if (mode !== "viewing") return;
+      function layout() {
         unzoom();
         place();
       }
@@ -332,24 +608,24 @@ if (!window.__areaFullscreen) {
         if (!fixed && !locked && (dx || dy)) window.scrollBy({ left: dx, top: dy, behavior: "instant" });
       }
 
+      // Drop the black bars: show the page across the whole screen at the same zoom.
+      function expand() {
+        dragged = true;
+        const w = window.innerWidth / zoom;
+        const h = window.innerHeight / zoom;
+        rect = { x: rect.x + rect.w / 2 - w / 2, y: rect.y + rect.h / 2 - h / 2, w, h };
+        layout();
+      }
+
       // Move the view by screen pixels. It first pans across the window, and once
       // it reaches an edge it scrolls the page underneath.
       const carry = { x: 0, y: 0 };
       function pan(screenX, screenY) {
         if (!dragged) expand();
-        if (video) {
-          cam.u -= screenX / (zoom * bounds.w);
-          cam.v -= screenY / (zoom * bounds.h);
-          const next = videoRect();
-          shift.x -= (next.x - rect.x) * zoom;
-          shift.y -= (next.y - rect.y) * zoom;
-          rect = next;
-          return move();
-        }
         const wantX = rect.x - screenX / zoom;
         const wantY = rect.y - screenY / zoom;
-        const x = clamp(wantX, window.innerWidth - rect.w);
-        const y = clamp(wantY, window.innerHeight - rect.h);
+        const x = between(wantX, 0, window.innerWidth - rect.w);
+        const y = between(wantY, 0, window.innerHeight - rect.h);
         shift.x -= (x - rect.x) * zoom;
         shift.y -= (y - rect.y) * zoom;
         rect.x = x;
@@ -363,235 +639,33 @@ if (!window.__areaFullscreen) {
         carry.y -= dy;
         if (!dx && !dy) return move();
         unzoom();
-        scrollAt(elementAt(rect.x + rect.w / 2, rect.y + rect.h / 2), dx, dy);
+        pins.keep(() => scrollAt(elementAt(rect.x + rect.w / 2, rect.y + rect.h / 2), dx, dy));
         place();
       }
 
-      // Drop the black bars: show the page across the whole screen at the same zoom.
-      function expand() {
-        dragged = true;
-        if (video) {
-          cam.k = Math.max(1, zoom / fitZoom());
-          cam.u = (rect.x + rect.w / 2 - bounds.x) / bounds.w;
-          cam.v = (rect.y + rect.h / 2 - bounds.y) / bounds.h;
-          return fit();
-        }
-        const w = window.innerWidth / zoom;
-        const h = window.innerHeight / zoom;
-        rect = { x: rect.x + rect.w / 2 - w / 2, y: rect.y + rect.h / 2 - h / 2, w, h };
-        fit();
-      }
-
-      // ---- Scroll wheel: zoom in or out around the pointer ----
-      let zoomStep = 0.15; // per wheel notch, changed in the toolbar popup
-      browser.storage.local.get({ zoomStep: 15 }).then((v) => (zoomStep = v.zoomStep / 100));
-
-      function zoomAt(x, y, notches) {
+      function zoomAt(x, y, factor) {
         if (!dragged) expand();
-        if (video) {
-          const k = between(cam.k * Math.pow(1 + zoomStep, -notches), 1, 20);
-          if (k === cam.k) return;
-          // The spot under the pointer stays under the pointer.
-          const left = (window.innerWidth - rect.w * zoom) / 2;
-          const top = (window.innerHeight - rect.h * zoom) / 2;
-          const u = (rect.x + (x - left) / zoom - bounds.x) / bounds.w;
-          const v = (rect.y + (y - top) / zoom - bounds.y) / bounds.h;
-          cam.k = k;
-          zoom = fitZoom() * k;
-          cam.u = u - (x - window.innerWidth / 2) / (zoom * bounds.w);
-          cam.v = v - (y - window.innerHeight / 2) / (zoom * bounds.h);
-          return fit();
-        }
-        const next = Math.max(1, Math.min(40, zoom * Math.pow(1 + zoomStep, -notches)));
+        const next = between(zoom * factor, 1, 40);
         if (next === zoom) return;
         // The spot under the pointer stays under the pointer.
         const pageX = rect.x + x / zoom;
         const pageY = rect.y + y / zoom;
         zoom = next;
         rect = { x: pageX - x / zoom, y: pageY - y / zoom, w: window.innerWidth / zoom, h: window.innerHeight / zoom };
-        fit();
+        layout();
       }
 
-      let wheel = null;
-      let zoomFrame = 0;
-      function onWheel(e) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        // Read deltaMode first: Firefox then reports mouse wheels in lines (3 per notch).
-        const unit = e.deltaMode === 1 ? 3 : e.deltaMode === 2 ? 1 : 100;
-        const notches = Math.max(-1, Math.min(1, e.deltaY / unit));
-        if (!notches) return;
-        wheel = { x: e.clientX, y: e.clientY, notches: (wheel ? wheel.notches : 0) + notches };
-        if (zoomFrame) return;
-        zoomFrame = requestAnimationFrame(() => {
-          zoomFrame = 0;
-          const w = wheel;
-          wheel = null;
-          zoomAt(w.x, w.y, w.notches);
-        });
-      }
-      cleanup.push(() => cancelAnimationFrame(zoomFrame));
-
-      let previousState = null;
-      let exited = false;
-      function exit() {
-        if (exited) return;
-        exited = true;
-        close();
+      function restore() {
+        pins.release();
         if (savedStyle === null) root.removeAttribute("style");
         else root.setAttribute("style", savedStyle);
         scrolled.forEach((pos, node) => node.scrollTo({ ...pos, behavior: "instant" }));
-        // If a click took you to another page, don't jump around on the new one.
+        // If the page changed address meanwhile, don't jump around on the new one.
         if (location.href === start.href) window.scrollTo({ left: start.x, top: start.y, behavior: "instant" });
-        if (previousState) browser.runtime.sendMessage({ type: "exit", state: previousState });
-      }
-      api.exit = exit;
-
-      let frame = 0;
-      const refit = () => {
-        cancelAnimationFrame(frame);
-        frame = requestAnimationFrame(fit);
-      };
-      listen(window, "resize", refit);
-      if (video) {
-        const sizes = new ResizeObserver(refit);
-        const styles = new MutationObserver(refit);
-        sizes.observe(video);
-        styles.observe(video, { attributes: true, attributeFilter: ["style", "class"] });
-        listen(video, "resize", refit); // a new video with a different shape
-        cleanup.push(() => { sizes.disconnect(); styles.disconnect(); });
-      }
-      // Layout can keep settling for a moment after the window changes size.
-      const timers = [150, 500, 1000].map((ms) => setTimeout(refit, ms));
-      cleanup.push(() => { timers.forEach(clearTimeout); cancelAnimationFrame(frame); });
-
-      // ---- Mouse: a press that moves is a drag; one that stays put is a normal click ----
-      const onExitBtn = (e) => {
-        const b = exitBtn.getBoundingClientRect();
-        return e.clientX >= b.left && e.clientX <= b.right && e.clientY >= b.top && e.clientY <= b.bottom;
-      };
-      let press = null;
-      let wasDrag = false; // the last press moved, so swallow the click that follows
-      let stillPresses = 0; // presses in a row without dragging
-      let hide = 0;
-      let pending = { x: 0, y: 0 };
-      let panFrame = 0;
-      const afterClick = [];
-      const flush = () => {
-        panFrame = 0;
-        const { x, y } = pending;
-        pending = { x: 0, y: 0 };
-        if (x || y) pan(x, y);
-      };
-      cleanup.push(() => {
-        clearTimeout(hide);
-        afterClick.forEach(clearTimeout);
-        cancelAnimationFrame(panFrame);
-      });
-
-      function block(e) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
       }
 
-      function endPress() {
-        if (!press) return;
-        wasDrag = press.moved;
-        stillPresses = press.moved ? 0 : stillPresses + 1;
-        press = null;
-        host.style.setProperty("pointer-events", "none", "important");
-        host.style.removeProperty("cursor");
-      }
-
-      function onPointer(e) {
-        if (!e.isTrusted) return;
-        const onLayer = e.target === host; // a black bar or the close button
-
-        switch (e.type) {
-          case "pointerdown":
-            wasDrag = false;
-            if (e.button === 0 && !onExitBtn(e)) press = { x: e.clientX, y: e.clientY, moved: false };
-            if (onLayer) block(e);
-            break;
-          case "pointermove": {
-            exitBtn.style.opacity = "1";
-            clearTimeout(hide);
-            hide = setTimeout(() => (exitBtn.style.opacity = "0"), 1500);
-            if (!press) return;
-            if (!(e.buttons & 1)) return endPress();
-            const dx = e.clientX - press.x;
-            const dy = e.clientY - press.y;
-            if (!press.moved && Math.hypot(dx, dy) < 4) return;
-            if (!press.moved) {
-              // It is a drag: from here on the page no longer sees the mouse.
-              host.style.setProperty("pointer-events", "auto", "important");
-              host.style.setProperty("cursor", "grabbing", "important");
-            }
-            press = { x: e.clientX, y: e.clientY, moved: true };
-            pending.x += dx;
-            pending.y += dy;
-            if (!panFrame) panFrame = requestAnimationFrame(flush);
-            block(e);
-            break;
-          }
-          case "pointerup":
-          case "pointercancel":
-            if ((press && press.moved) || onLayer) block(e);
-            endPress();
-            break;
-          case "mousedown":
-            if (onLayer) block(e);
-            break;
-          case "mousemove":
-            if (press && press.moved) block(e);
-            break;
-          case "mouseup":
-            if (wasDrag || onLayer) block(e);
-            break;
-          case "click":
-            if (e.button === 0 && onExitBtn(e)) {
-              block(e);
-              exit();
-            } else if (onLayer || (wasDrag && e.detail)) {
-              block(e);
-            } else {
-              const link = e.target.closest && e.target.closest("a[href]");
-              // A link that opens a new tab would leave this one stuck in full screen.
-              if (link && (link.target === "_blank" || e.ctrlKey || e.metaKey || e.shiftKey)) exit();
-              // The click may have changed the page (a viewer opening, say): line up again.
-              else afterClick.push(setTimeout(refit, 100), setTimeout(refit, 600));
-            }
-            break;
-          case "dblclick":
-            block(e);
-            // Two quick drags also count as a double-click to the browser, so ignore those.
-            if (e.button === 0 && stillPresses >= 2) exit();
-            break;
-          case "dragstart":
-          case "selectstart":
-            if (press) e.preventDefault(); // no text selection or ghost images while dragging
-            break;
-          default: // right and middle clicks
-            if (onLayer) block(e);
-        }
-      }
-      for (const type of [
-        "pointerdown", "pointermove", "pointerup", "pointercancel", "mousedown", "mousemove",
-        "mouseup", "click", "dblclick", "auxclick", "contextmenu", "dragstart", "selectstart",
-      ]) {
-        listen(window, type, onPointer, true);
-      }
-      // Following a link must not leave the window stuck in full screen.
-      listen(window, "pagehide", exit);
-      listen(window, "wheel", onWheel, { capture: true, passive: false });
-      onEscape(exit);
-      fit();
-
-      browser.runtime.sendMessage({ type: "enter" }).then((state) => {
-        // If Escape was pressed before the window finished switching, undo it.
-        if (exited) return browser.runtime.sendMessage({ type: "exit", state });
-        previousState = state;
-      });
+      pins.keep(unzoom);
+      viewer(shadow, { layout, pan, zoomAt, restore });
     }
 
     const api = {

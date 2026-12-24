@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Area Fullscreen",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Press a hotkey, drag a rectangle, and view that part of the page live in full screen. Escape exits.",
   "browser_specific_settings": {
     "gecko": {
